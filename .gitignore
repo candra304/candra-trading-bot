@@ -1,0 +1,4 @@
+# Secrets lokal Wrangler — jangan pernah commit
+.dev.vars
+.wrangler/
+node_modules/

@@ -1,0 +1,30 @@
+# wrangler.toml — Cloudflare Workers: candra-trading-bot
+# ============================================================
+# Bot Telegram saja (tanpa APK, tanpa chart). Deploy:
+#   npx wrangler deploy
+# ATAU hubungkan repo ini ke Cloudflare (Workers & Pages -> Connect to
+# Git) supaya tiap push ke main otomatis deploy.
+# Isi dulu KV namespace id di bawah (lihat README.md langkah 2).
+# JANGAN tulis token Telegram / chat id di file ini.
+
+name = "candra-trading-bot"
+main = "src/worker.js"
+compatibility_date = "2026-11-30"
+
+# Cron trigger: cek tiap 1 menit (sinyal datang ~1–2 menit setelah
+# candle M5 close). 1.440 run/hari — jauh di bawah batas gratis
+# Workers (100.000 req/hari). KV TIDAK ditulis tiap run: hanya saat
+# ada perubahan penting ATAU paling cepat 1x per candle M5 baru
+# (~288 writes/hari, batas gratis KV 1.000 writes/hari).
+[triggers]
+crons = ["* * * * *"]
+
+# State per pair disimpan di KV supaya Worker yang stateless tidak
+# kirim sinyal dobel. Buat dulu dengan:
+#   npx wrangler kv namespace create WATCHER_STATE
+#   npx wrangler kv namespace create WATCHER_STATE --preview
+# lalu ganti kedua id placeholder di bawah dengan id yang keluar.
+[[kv_namespaces]]
+binding = "WATCHER_STATE"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+preview_id = "REPLACE_WITH_YOUR_KV_PREVIEW_ID"
