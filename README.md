@@ -67,7 +67,13 @@ tiap cron run (tanpa webhook — token tetap aman sebagai secret).
 | `/lot` | Lihat setting akun + contoh lot tiap pair dari ATR terakhir |
 | `/status` | Harga + RSI M5 + EMA50 H1 + posisi terbuka + akun |
 | `/cek` | Hasil cek market barusan |
+| `/dashboard` | Dasbor lengkap: status, semua pair, posisi, sesi, akun, sinyal hari ini |
 | `/help` | Daftar perintah |
+
+Tombol menu (☰) di Telegram menampilkan semua perintah di atas —
+didaftarkan otomatis oleh Worker lewat `setMyCommands` (sekali setelah
+deploy; kalau gagal, dicoba lagi run berikutnya). Aturan tetap: setiap
+bot Telegram yang dibuat harus mendaftarkan perintahnya.
 
 Default akun: **$1000**, risk **1%**/trade (max 10%).
 

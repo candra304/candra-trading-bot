@@ -26,6 +26,8 @@
  *  14. v4 — cron 1 menit di wrangler.toml, batas masuk di pesan
  *      sinyal, tombol inline /akun & /risk (callback_query), dan
  *      throttle tulis KV (max 1x per candle M5 baru).
+ *  15. v5 — /dashboard (pesan dasbor + tradeLog harian) + tombol menu
+ *      Telegram (setMyCommands, BOT_COMMANDS, flag commandsRegistered).
  */
 import fs from 'node:fs';
 import { calcRSI, calcEMA, calcATR, calcZScore, customTemplate, INDICATORS } from './src/indicators.js';
@@ -33,6 +35,8 @@ import { PAIRS, STRATEGY } from './src/config.js';
 import workerDefault, {
   evaluateSignal, isRsiExit, isInSession, fmtPrice, displayLabel, runCheck,
   calcLot, pnlUsd, riskPerLot, signalMessage, pollTelegramCommands, answerCallbackQuery,
+  dashboardMessage, setBotCommands, BOT_COMMANDS, logTradeOpen, logTradeClose,
+  helpMessage, wibDateKey, sessionLine,
 } from './src/worker.js';
 
 let passed = 0, failed = 0;
@@ -579,6 +583,149 @@ console.log('== 14d. Throttle tulis KV (cron 1 menit, max ~1x per candle M5) =='
   check('Throttle run C: KV write total 2x (bukan tiap run)', kv14.putCount === 2, `(dapat ${kv14.putCount})`);
   const savedC = JSON.parse(await kv14.get('state:v1'));
   check('Throttle: watermark lastKvWriteM5 tercatat di state', savedC.lastKvWriteM5 === savedC.pairs.XAUUSD.lastClosedM5Time, `(watermark ${savedC.lastKvWriteM5}, lastClosed ${savedC.pairs.XAUUSD.lastClosedM5Time})`);
+}
+
+// ---------------- 15. v5 — /dashboard + tombol menu Telegram ----------------
+console.log('== 15a. dashboardMessage: dasbor lengkap ==');
+{
+  const todayKey = wibDateKey(new Date());
+  const state15 = {
+    account: { balance: 1000, riskPct: 1 },
+    snapshots: {
+      XAUUSD: { lastClose: 3626.30, rsi: 36.6, ema50: 3634.91, atr: 3.56 },
+      USTEC: { lastClose: 27062.35, rsi: 43.2, ema50: 26756.73, atr: 39.11 },
+      USDCHF: { lastClose: 0.84130, rsi: 44.7, ema50: 0.83777, atr: 0.00023 },
+    },
+    snapshotsAt: new Date().toISOString(),
+    pairs: {
+      XAUUSD: { lastClosedM5Time: 1796068800, lastSignalDirection: 'BUY', openPosition: { direction: 'BUY', entry: 3643.42, sl: 3639.16, tp: 3649.81, lot: 0.02, riskUsd: 8.52, rewardUsd: 12.78, barsHeld: 5 } },
+      USTEC: { lastClosedM5Time: 1796068800, lastSignalDirection: null, openPosition: null },
+      USDCHF: { lastClosedM5Time: 1796068800, lastSignalDirection: 'SELL', openPosition: null },
+    },
+    tradeLog: [
+      { date: todayKey, pair: 'XAUUSD', direction: 'BUY', entry: 3643.42, lot: 0.02, riskUsd: 8.52, exit: 3649.81, exitReason: 'TP', pnlUsd: 12.78, rMultiple: 1.5 },
+      { date: todayKey, pair: 'USTEC', direction: 'SELL', entry: 27000, lot: 0.25, riskUsd: 10, exit: null, exitReason: null, pnlUsd: null, rMultiple: null },
+    ],
+    pendingMessages: [],
+  };
+  const dash = dashboardMessage(state15);
+  check('Dasbor: judul DASHBOARD', dash.startsWith('📊 DASHBOARD'), dash.slice(0, 80));
+  check('Dasbor: baris XAUUSD harga + RSI + EMA50', dash.includes('XAUUSD: 3626.30 | RSI 36.6 | EMA50 H1 3634.91'), dash);
+  check('Dasbor: XAUUSD di bawah EMA50 -> filter hanya SELL', dash.includes('di bawah EMA50 (filter: hanya SELL)'));
+  check('Dasbor: USTEC di atas EMA50 -> filter hanya BUY', dash.includes('di atas EMA50 (filter: hanya BUY)'));
+  check('Dasbor: posisi BUY terbuka + lot + risk', dash.includes('🔓 BUY @ 3643.42 | Lot 0.02 | Risk $8.52'));
+  check('Dasbor: sinyal terakhir BUY (XAUUSD) + SELL (USDCHF)', dash.includes('Sinyal terakhir: BUY') && dash.includes('Sinyal terakhir: SELL'));
+  check('Dasbor: akun $1,000 risk 1% (=$10.00)', dash.includes('Akun: $1,000 | Risk/trade: 1% (=$10.00)'));
+  check('Dasbor: ringkasan hari ini 2 sinyal, 1 selesai, net +$12.78 (+1.50R)', dash.includes('2 sinyal | 1 selesai, net +$12.78 (+1.50R)'), dash);
+  check('Dasbor: baris trade hari ini (TP + USTEC terbuka)', dash.includes('XAUUSD BUY @ 3643.42 — TP +$12.78 (+1.50R)') && dash.includes('USTEC SELL @ 27000.00 — 🔓 terbuka'));
+
+  check('sessionLine: 20:00 WIB DALAM SESI', sessionLine(wibDate(20)).includes('DALAM SESI'));
+  check('sessionLine: 10:00 WIB di luar sesi, buka lagi 15:00', sessionLine(wibDate(10)).includes('di luar sesi') && sessionLine(wibDate(10)).includes('15:00'));
+  check('wibDateKey: format YYYY-MM-DD', /^\d{4}-\d{2}-\d{2}$/.test(wibDateKey(new Date())));
+
+  const empty = dashboardMessage({ account: { balance: 1000, riskPct: 1 }, snapshots: null, pairs: {}, tradeLog: [], pendingMessages: [] });
+  check('Dasbor state kosong: tidak crash, "data belum masuk"', empty.includes('data belum masuk'));
+  check('Dasbor state kosong: "belum ada sinyal" hari ini', empty.includes('belum ada sinyal'));
+}
+
+console.log('== 15b. tradeLog: buka + tutup trade ==');
+{
+  const st = { tradeLog: [] };
+  const xau = PAIRS[0];
+  logTradeOpen(st, xau, { direction: 'BUY', entry: 3660, sl: 3656, tp: 3666 }, { lot: 0.02, riskUsd: 8.52, rewardUsd: 12.78 });
+  check('logTradeOpen: 1 entri, exit null', st.tradeLog.length === 1 && st.tradeLog[0].exit === null);
+  check('logTradeOpen: date = hari ini (WIB)', st.tradeLog[0].date === wibDateKey(new Date()));
+  check('logTradeOpen: lot + risk tersimpan', st.tradeLog[0].lot === 0.02 && st.tradeLog[0].riskUsd === 8.52);
+  logTradeClose(st, xau, 3666, 'TP');
+  check('logTradeClose: exit 3666 + alasan TP', st.tradeLog[0].exit === 3666 && st.tradeLog[0].exitReason === 'TP');
+  check('logTradeClose: PnL +$12.00 (0.02 lot x $6 x 100)', Math.abs(st.tradeLog[0].pnlUsd - 12) < 0.01, `(dapat ${st.tradeLog[0].pnlUsd})`);
+  check('logTradeClose: R = 12/8.52 = 1.41', Math.abs(st.tradeLog[0].rMultiple - 12 / 8.52) < 0.01, `(dapat ${st.tradeLog[0].rMultiple})`);
+  logTradeClose(st, xau, 3666, 'TP');
+  check('logTradeClose tanpa entri terbuka: tidak mengubah apa-apa', st.tradeLog.length === 1 && st.tradeLog[0].exit === 3666);
+  // Cap 50 entri: 55x buka -> hanya 50 terakhir tersimpan.
+  const st2 = { tradeLog: [] };
+  for (let i = 0; i < 55; i++) logTradeOpen(st2, xau, { direction: 'BUY', entry: 3600 + i, sl: 3596, tp: 3606 }, { lot: 0.01, riskUsd: 1, rewardUsd: 1.5 });
+  check('tradeLog: max 50 entri (55x buka -> 50)', st2.tradeLog.length === 50 && st2.tradeLog[0].entry === 3605, `(dapat ${st2.tradeLog.length}, pertama ${st2.tradeLog[0]?.entry})`);
+}
+
+console.log('== 15c. setBotCommands: tombol menu Telegram ==');
+{
+  const calls = [];
+  const fetchCmd = async (url, opts) => {
+    calls.push({ url, body: JSON.parse(opts?.body || '{}') });
+    return { ok: true, json: async () => ({ ok: true, result: true }) };
+  };
+  check('setBotCommands: true saat Telegram ok', (await setBotCommands({ TELEGRAM_BOT_TOKEN: 'T' }, fetchCmd)) === true);
+  check('setBotCommands: POST ke setMyCommands', calls.some((c) => String(c.url).includes('/setMyCommands')));
+  check('setBotCommands: 7 perintah termasuk dashboard', calls[0]?.body?.commands?.length === 7 && calls[0].body.commands.some((c) => c.command === 'dashboard'));
+  check('setBotCommands: ada status, cek, akun, risk, lot, help', ['status', 'cek', 'akun', 'risk', 'lot', 'help'].every((c) => calls[0].body.commands.some((x) => x.command === c)));
+  check('setBotCommands: tanpa token -> false', (await setBotCommands({}, fetchCmd)) === false);
+  const failFetch = async () => ({ ok: true, json: async () => ({ ok: false, description: 'bad' }) });
+  check('setBotCommands: ditolak Telegram -> false', (await setBotCommands({ TELEGRAM_BOT_TOKEN: 'T' }, failFetch)) === false);
+  const throwFetch = async () => { throw new Error('putus'); };
+  check('setBotCommands: jaringan putus -> false (tidak throw)', (await setBotCommands({ TELEGRAM_BOT_TOKEN: 'T' }, throwFetch)) === false);
+  check('BOT_COMMANDS: 7 perintah, dashboard urutan ke-3', BOT_COMMANDS.length === 7 && BOT_COMMANDS[2].command === 'dashboard');
+  check('/help: menyebut /dashboard', helpMessage().includes('/dashboard'));
+}
+
+console.log('== 15d. Perintah /dashboard dijawab bot ==');
+{
+  const sent15 = [];
+  let updates15 = [];
+  const fetch15 = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('/getUpdates')) return { ok: true, json: async () => ({ ok: true, result: updates15.splice(0) }) };
+    if (u.includes('/answerCallbackQuery')) return { ok: true, json: async () => ({ ok: true, result: true }) };
+    if (u.includes('/sendMessage')) {
+      sent15.push(JSON.parse(opts?.body || '{}'));
+      return { ok: true, json: async () => ({ ok: true, result: {} }) };
+    }
+    throw new Error('URL tidak dikenal di tes 15d: ' + u);
+  };
+  const env15 = { TELEGRAM_BOT_TOKEN: 'TEST_TOKEN', TELEGRAM_CHAT_ID: '111' };
+  const state15b = {
+    account: { balance: 1000, riskPct: 1 },
+    telegramOffset: null, pairs: {},
+    snapshots: { XAUUSD: { lastClose: 3626.30, rsi: 36.6, ema50: 3634.91, atr: 3.56 } },
+    snapshotsAt: new Date().toISOString(), tradeLog: [], pendingMessages: [],
+  };
+  updates15 = [{ update_id: 1, message: { chat: { id: 111 }, text: '/dashboard' } }];
+  const a15 = await pollTelegramCommands(env15, fetch15, state15b, {});
+  check('/dashboard: dijawab 1 pesan dasbor', a15 === 1 && sent15.some((b) => b.text.startsWith('📊 DASHBOARD')), JSON.stringify(sent15.map((b) => (b.text || '').slice(0, 40))));
+  // Chat lain tetap diabaikan.
+  updates15 = [{ update_id: 2, message: { chat: { id: 99999 }, text: '/dashboard' } }];
+  const a15b = await pollTelegramCommands(env15, fetch15, state15b, {});
+  check('/dashboard dari chat lain: TIDAK dijawab', a15b === 0 && sent15.length === 1);
+}
+
+console.log('== 15e. runCheck end-to-end v5: tradeLog + menu terdaftar ==');
+{
+  const kv15 = new MockKV();
+  let setCmdCalls = 0;
+  const countingFetch = async (url, opts) => {
+    if (String(url).includes('/setMyCommands')) setCmdCalls++;
+    return mockFetchFactory(xauM5)(url, opts);
+  };
+  const env15b = { TELEGRAM_BOT_TOKEN: 'TEST_TOKEN', TELEGRAM_CHAT_ID: '12345', WATCHER_STATE: kv15 };
+  const r15a = await runCheck(env15b, countingFetch);
+  check('Run 1 v5: 2 pesan (boot + sinyal)', r15a.messagesSent === 2, `(dapat ${r15a.messagesSent})`);
+  const saved15a = JSON.parse(await kv15.get('state:v1'));
+  check('Run 1 v5: state version 5', saved15a.version === 5, `(dapat ${saved15a.version})`);
+  check('Run 1 v5: tradeLog 1 entri BUY terbuka', saved15a.tradeLog?.length === 1 && saved15a.tradeLog[0].direction === 'BUY' && saved15a.tradeLog[0].exit === null, JSON.stringify(saved15a.tradeLog));
+  check('Run 1 v5: commandsRegistered true', saved15a.commandsRegistered === true);
+  check('Run 1 v5: setMyCommands dipanggil 1x', setCmdCalls === 1, `(dapat ${setCmdCalls})`);
+  await runCheck(env15b, countingFetch);
+  check('Run 2 v5: setMyCommands TIDAK dipanggil ulang', setCmdCalls === 1, `(dapat ${setCmdCalls})`);
+  await runCheck(env15b, mockFetchFactory(xauM5Exit));
+  const saved15c = JSON.parse(await kv15.get('state:v1'));
+  check('Run 3 v5: tradeLog tertutup alasan RSI 50, exit 3700', saved15c.tradeLog?.[0]?.exitReason === 'RSI 50' && saved15c.tradeLog[0].exit === 3700, JSON.stringify(saved15c.tradeLog?.[0]));
+  check('Run 3 v5: PnL trade tercatat > 0 (exit di atas entry)', (saved15c.tradeLog[0].pnlUsd || 0) > 0, `(dapat ${saved15c.tradeLog[0].pnlUsd})`);
+  check('Run 3 v5: R tercatat > 0', (saved15c.tradeLog[0].rMultiple || 0) > 0, `(dapat ${saved15c.tradeLog[0].rMultiple})`);
+
+  const res15 = await workerDefault.fetch(new Request('https://candra-trading-bot.example.workers.dev/'), env15b);
+  const body15 = await res15.json();
+  check('GET / menyebut /dashboard di daftar perintah', String(body15.telegramCommands).includes('/dashboard'));
+  check('GET / state version 5 + tradeLog ada', body15.state?.version === 5 && Array.isArray(body15.state?.tradeLog));
 }
 
 console.log(`\nHasil: ${passed} lulus, ${failed} gagal`);

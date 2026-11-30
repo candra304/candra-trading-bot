@@ -105,6 +105,24 @@
  *      ($1000/$2500/$5000 dan 0.5%/1%/2%) lewat callback_query;
  *      perintah teks /akun <n>, /risk <n>, /lot tetap jalan.
  *      Hanya chat id terdaftar yang boleh pakai perintah/tombol.
+ *
+ * v5 — DASHBOARD + TOMBOL MENU (2026-12-01, perintah Candra:
+ * "Buat bot untuk bisa menampilkan dasbornya" + "Tambah kan tombol
+ * menu setiap buat bot di telegram"):
+ *   1. Perintah baru /dashboard — dasbor lengkap dalam satu pesan:
+ *      status watcher, harga + RSI + EMA50 H1 + jarak ke EMA per pair,
+ *      posisi terbuka + lot + risk/reward, sesi (buka/tutup), akun,
+ *      dan ringkasan hari ini dari tradeLog (sinyal + hasil trade).
+ *   2. tradeLog di state: tiap sinyal dicatat saat posisi dibuka,
+ *      ditutup saat exit (TP/SL/RSI 50/max hold) dengan PnL $ + R.
+ *      Max 50 entri terakhir.
+ *   3. TOMBOL MENU Telegram: perintah didaftarkan lewat
+ *      setMyCommands (BOT_COMMANDS) supaya tombol menu (☰) di
+ *      Telegram menampilkan semua perintah. Didaftarkan otomatis
+ *      saat run pertama setelah deploy (flag commandsRegistered di
+ *      state); kalau gagal, dicoba lagi run berikutnya.
+ *      ATURAN TETAP: setiap bot Telegram yang dibuat harus
+ *      mendaftarkan perintahnya lewat setMyCommands.
  */
 import { PAIRS, STRATEGY, DEFAULT_ACCOUNT } from './config.js';
 import { calcRSI, calcEMA, calcATR } from './indicators.js';
@@ -303,6 +321,7 @@ export function helpMessage() {
     'Perintah:',
     '/status — harga, RSI, EMA50 H1, posisi terbuka, akun',
     '/cek — hasil cek market barusan',
+    '/dashboard — dasbor lengkap: status, semua pair, posisi, sesi, akun, hari ini',
     '/akun — tap tombol $1000/$2500/$5000, atau /akun <nominal> (contoh: /akun 2500)',
     '/risk — tap tombol 0.5%/1%/2%, atau /risk <persen> (contoh: /risk 1)',
     '/lot — lihat setting akun + contoh lot per pair dari ATR terakhir',
@@ -334,6 +353,134 @@ export function lotMessage(state) {
     );
   }
   lines.push('Ubah: /akun 2500 lalu /risk 1');
+  return lines.join('\n');
+}
+
+// ---------- v5 — Dasbor + tombol menu Telegram ----------
+// BOT_COMMANDS: daftar perintah yang didaftarkan ke Telegram lewat
+// setMyCommands, supaya tombol menu (☰) di samping kolom chat
+// menampilkan semua perintah. ATURAN TETAP: setiap bot Telegram yang
+// dibuat harus mendaftarkan perintahnya — jangan biarkan menu kosong.
+export const BOT_COMMANDS = [
+  { command: 'status', description: 'Harga, RSI, EMA50 H1, posisi terbuka' },
+  { command: 'cek', description: 'Hasil cek market barusan' },
+  { command: 'dashboard', description: 'Dasbor lengkap bot' },
+  { command: 'akun', description: 'Atur ukuran akun ($1000/$2500/$5000)' },
+  { command: 'risk', description: 'Atur risk per trade (0.5%/1%/2%)' },
+  { command: 'lot', description: 'Lihat setting akun + contoh lot' },
+  { command: 'help', description: 'Daftar perintah' },
+];
+
+// Daftarkan daftar perintah ke Telegram (menu ☰). Idempotent —
+// Telegram menimpa daftar lama. Return true kalau Telegram menjawab ok.
+export async function setBotCommands(env, fetcher = fetch) {
+  if (!env.TELEGRAM_BOT_TOKEN) return false;
+  try {
+    const res = await fetcher(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/setMyCommands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ commands: BOT_COMMANDS }),
+    });
+    const data = await res.json();
+    if (data.ok) return true;
+    console.log('setMyCommands ditolak: ' + JSON.stringify(data));
+    return false;
+  } catch (e) {
+    console.log('setMyCommands gagal: ' + e.message);
+    return false;
+  }
+}
+
+// Kunci tanggal WIB (YYYY-MM-DD) untuk ringkasan "hari ini".
+export function wibDateKey(date) {
+  const { date: w } = wibParts(date);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${w.getFullYear()}-${p(w.getMonth() + 1)}-${p(w.getDate())}`;
+}
+
+// Baris sesi: dalam sesi / di luar sesi + kapan sesi berikutnya buka.
+export function sessionLine(date = new Date()) {
+  if (isInSession(date)) return 'DALAM SESI (15:00–03:00 WIB) — tutup 03:00 WIB';
+  return 'di luar sesi — buka lagi 15:00 WIB';
+}
+
+// v5 — tradeLog: riwayat trade untuk dasbor (max 50 entri terakhir).
+// Dibuka saat sinyal dibuat, ditutup saat exit (TP/SL/RSI 50/max hold).
+export function logTradeOpen(state, pair, sig, lotInfo) {
+  if (!Array.isArray(state.tradeLog)) state.tradeLog = [];
+  state.tradeLog.push({
+    date: wibDateKey(new Date()),
+    time: fmtWIB(new Date()),
+    pair: pair.symbol,
+    direction: sig.direction,
+    entry: sig.entry, sl: sig.sl, tp: sig.tp,
+    lot: lotInfo.lot, riskUsd: lotInfo.riskUsd, rewardUsd: lotInfo.rewardUsd,
+    exit: null, exitReason: null, pnlUsd: null, rMultiple: null,
+  });
+  if (state.tradeLog.length > 50) state.tradeLog = state.tradeLog.slice(-50);
+}
+
+export function logTradeClose(state, pair, exitPrice, reason) {
+  const log = [...(state.tradeLog || [])].reverse().find((t) => t.pair === pair.symbol && t.exit == null);
+  if (!log) return;
+  log.exit = exitPrice;
+  log.exitReason = reason;
+  log.pnlUsd = pnlUsd(pair, log.lot, log.entry, exitPrice, log.direction);
+  log.rMultiple = log.riskUsd ? log.pnlUsd / log.riskUsd : null;
+}
+
+// v5 — pesan /dashboard: semua yang bot tahu, dalam satu pesan.
+export function dashboardMessage(state) {
+  const lines = ['📊 DASHBOARD — RSI M5 + EMA50 H1'];
+  const acc = state.account || { ...DEFAULT_ACCOUNT };
+  lines.push('✅ Watcher jalan | cek tiap 1 menit (cron)');
+  lines.push(`Sesi: ${sessionLine()}`);
+  lines.push(`Akun: $${acc.balance.toLocaleString('en-US')} | Risk/trade: ${acc.riskPct}% (=$${((acc.balance * acc.riskPct) / 100).toFixed(2)})`);
+  if (state.snapshotsAt) lines.push(`Data per: ${fmtWIB(new Date(state.snapshotsAt))}`);
+  lines.push('');
+  for (const pair of PAIRS) {
+    const s = state.snapshots?.[pair.symbol];
+    const pst = state.pairs?.[pair.symbol];
+    const d = pair.decimals;
+    if (s && s.lastClose != null) {
+      lines.push(`${displayLabel(pair)}: ${fmtPrice(s.lastClose, d)} | RSI ${s.rsi != null ? s.rsi.toFixed(1) : '—'} | EMA50 H1 ${fmtPrice(s.ema50, d)}`);
+      if (s.ema50 != null) {
+        const diff = s.lastClose - s.ema50;
+        const side = diff >= 0 ? 'di atas' : 'di bawah';
+        lines.push(`  Harga ${fmtPrice(Math.abs(diff), d)} ${side} EMA50 (filter: hanya ${diff >= 0 ? 'BUY' : 'SELL'})`);
+      }
+    } else {
+      lines.push(`${displayLabel(pair)}: data belum masuk`);
+    }
+    if (pst?.openPosition) {
+      const p = pst.openPosition;
+      lines.push(`  🔓 ${p.direction} @ ${fmtPrice(p.entry, d)} | Lot ${p.lot != null ? p.lot.toFixed(2) : '—'} | Risk $${p.riskUsd != null ? p.riskUsd.toFixed(2) : '—'} | Reward $${p.rewardUsd != null ? p.rewardUsd.toFixed(2) : '—'} | SL ${fmtPrice(p.sl, d)} | TP ${fmtPrice(p.tp, d)}${p.barsHeld != null ? ` | ${p.barsHeld} bar` : ''}`);
+    } else {
+      lines.push('  (tidak ada posisi terbuka)');
+    }
+    lines.push(`  Sinyal terakhir: ${pst?.lastSignalDirection || '—'}`);
+  }
+  // Ringkasan hari ini (WIB) dari tradeLog.
+  const today = wibDateKey(new Date());
+  const todays = (state.tradeLog || []).filter((t) => t.date === today);
+  const closedToday = todays.filter((t) => t.exit != null);
+  const netUsd = closedToday.reduce((a, t) => a + (t.pnlUsd || 0), 0);
+  const netR = closedToday.reduce((a, t) => a + (t.rMultiple || 0), 0);
+  lines.push('');
+  if (!todays.length) {
+    lines.push(`📅 Hari ini (${today.slice(8)}/${today.slice(5, 7)}): belum ada sinyal`);
+  } else {
+    const sign = netUsd >= 0 ? '+' : '';
+    lines.push(`📅 Hari ini (${today.slice(8)}/${today.slice(5, 7)}): ${todays.length} sinyal | ${closedToday.length} selesai, net ${sign}$${netUsd.toFixed(2)} (${sign}${netR.toFixed(2)}R)`);
+    for (const t of todays) {
+      const tDec = PAIRS.find((p) => p.symbol === t.pair)?.decimals ?? 2;
+      const res = t.exit == null ? '🔓 terbuka' : `${t.exitReason} ${t.pnlUsd >= 0 ? '+' : ''}$${t.pnlUsd.toFixed(2)} (${t.rMultiple >= 0 ? '+' : ''}${t.rMultiple.toFixed(2)}R)`;
+      lines.push(`  ${t.pair} ${t.direction} @ ${fmtPrice(t.entry, tDec)} — ${res}`);
+    }
+  }
+  if (state.pendingMessages?.length) lines.push(`⚠️ Pesan tertunda (gagal kirim, di-retry otomatis): ${state.pendingMessages.length}`);
+  lines.push(`Waktu: ${fmtWIB(new Date())}`);
+  lines.push('Perintah: /status /cek /lot /akun /risk /help');
   return lines.join('\n');
 }
 
@@ -397,6 +544,7 @@ export async function pollTelegramCommands(env, fetcher, state, runSummary) {
     let replyMarkup = null;
     if (cmd === '/start' || cmd === '/help') reply = helpMessage();
     else if (cmd === '/status') reply = statusMessage(state);
+    else if (cmd === '/dashboard') reply = dashboardMessage(state);
     else if (cmd === '/lot') reply = lotMessage(state);
     else if (cmd === '/akun') {
       const v = parseFloat(arg);
@@ -556,7 +704,7 @@ function newPairState() {
 
 function newState() {
   return {
-    version: 4,
+    version: 5,
     bootSentAt: null,
     pairs: Object.fromEntries(PAIRS.map((p) => [p.symbol, newPairState()])),
     // v2 — anti-hilang: pesan yang gagal terkirim disimpan di sini,
@@ -570,6 +718,9 @@ function newState() {
     account: { ...DEFAULT_ACCOUNT },
     // v4 — throttle tulis KV: candle M5 terakhir saat KV ditulis.
     lastKvWriteM5: null,
+    // v5 — dasbor: riwayat trade + flag menu Telegram terdaftar.
+    tradeLog: [],
+    commandsRegistered: false,
   };
 }
 
@@ -591,7 +742,10 @@ function loadState(raw) {
     }
     // Migrasi -> v4: watermark tulis KV (throttle).
     if (s.lastKvWriteM5 === undefined) s.lastKvWriteM5 = null;
-    s.version = 4;
+    // Migrasi -> v5: riwayat trade + flag menu Telegram.
+    if (!Array.isArray(s.tradeLog)) s.tradeLog = [];
+    if (s.commandsRegistered === undefined) s.commandsRegistered = false;
+    s.version = 5;
     return s;
   } catch {
     return null;
@@ -686,6 +840,7 @@ export async function runCheck(env, fetcher = fetch, opts = {}) {
             if (pnlLine) lines.push(pnlLine);
             lines.push(`Waktu: ${fmtWIB(closeTime)}`);
             outbox.push(lines.join('\n'));
+            logTradeClose(state, pair, candle.close, 'RSI 50');
             pst.openPosition = null;
             pst.lastSignalDirection = null;
           } else if (pos.barsHeld >= STRATEGY.maxHoldBars) {
@@ -697,6 +852,7 @@ export async function runCheck(env, fetcher = fetch, opts = {}) {
             if (pnlLine) lines.push(pnlLine);
             lines.push(`Waktu: ${fmtWIB(closeTime)}`);
             outbox.push(lines.join('\n'));
+            logTradeClose(state, pair, candle.close, 'Max hold 48 bar');
             pst.openPosition = null;
             pst.lastSignalDirection = null;
           }
@@ -724,6 +880,7 @@ export async function runCheck(env, fetcher = fetch, opts = {}) {
           openedAt: closeTime.toISOString(), barsHeld: 0,
         };
         pst.lastSignalDirection = sig.direction;
+        logTradeOpen(state, pair, sig, lotInfo);
         pendingSignals.push({ pair, sig });
       }
     } catch (e) {
@@ -769,6 +926,7 @@ export async function runCheck(env, fetcher = fetch, opts = {}) {
         if (hitPnl != null) lines.push(`Lot ${p.lot.toFixed(2)} → ${hitPnl >= 0 ? '+' : ''}$${hitPnl.toFixed(2)} (jika entry sesuai sinyal)`);
         lines.push(`Waktu: ${fmtWIB(new Date())}`);
         outbox.push(lines.join('\n'));
+        logTradeClose(state, pair, price, hitTP ? 'TP' : 'SL');
         pst.openPosition = null;
         pst.lastSignalDirection = null;
         stateChanged = true;
@@ -861,6 +1019,18 @@ export async function runCheck(env, fetcher = fetch, opts = {}) {
     urgentChange = true; // perintah masuk / setting akun berubah — simpan segera
   }
 
+  // v5 — tombol menu Telegram: daftarkan perintah sekali (flag di state).
+  // Kalau gagal (misal Telegram error), dicoba lagi run berikutnya.
+  if (!state.commandsRegistered) {
+    if (await setBotCommands(env, fetcher)) {
+      state.commandsRegistered = true;
+      stateChanged = true;
+      urgentChange = true;
+    } else {
+      console.log('setMyCommands gagal — dicoba lagi run berikutnya');
+    }
+  }
+
   // 5) Simpan state ke KV — v4 THROTTLE: dengan cron 1 menit, tulis
   //    HANYA kalau ada perubahan penting (urgentChange) ATAU candle M5
   //    baru sudah close sejak tulis terakhir (paling cepat 1x per
@@ -914,7 +1084,7 @@ export default {
       mode: 'cloudflare-workers — TELEGRAM ONLY (bot sinyal, tanpa APK)',
       cron: '* * * * *',
       strategy: 'RSI14 M5 + EMA50 H1, sesi 15:00-03:00 WIB',
-      telegramCommands: '/status /cek /help /akun /risk /lot — /akun & /risk bisa pakai tombol inline (polling getUpdates tiap cron run)',
+      telegramCommands: '/status /cek /dashboard /help /akun /risk /lot — /akun & /risk bisa pakai tombol inline (polling getUpdates tiap cron run)',
       note: 'Sinyal via cron tiap 1 menit. Buka /test untuk 1x cek manual + pesan boot.',
       state,
     });
