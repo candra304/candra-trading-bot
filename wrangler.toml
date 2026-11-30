@@ -26,5 +26,5 @@ crons = ["* * * * *"]
 # lalu ganti kedua id placeholder di bawah dengan id yang keluar.
 [[kv_namespaces]]
 binding = "WATCHER_STATE"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
-preview_id = "REPLACE_WITH_YOUR_KV_PREVIEW_ID"
+id = "cda5770b19b944518e08360aa67e2dd5"
+preview_id = "cda5770b19b944518e08360aa67e2dd5"
