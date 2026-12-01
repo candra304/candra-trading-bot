@@ -57,8 +57,16 @@ dalam $ sesuai lot sinyal.
 
 ## Perintah bot (kirim ke bot di Telegram)
 
-Hanya chat id terdaftar yang dijawab. Bot memakai polling `getUpdates`
-tiap cron run (tanpa webhook — token tetap aman sebagai secret).
+Hanya chat id terdaftar yang dijawab. **v6 — bot memakai webhook:**
+Telegram mendorong perintah/tombol ke `POST /telegram` (balasan dalam
+hitungan detik), bukan lagi diambil lewat polling `getUpdates` tiap
+cron run (balasan bisa telat sampai 1 menit). Webhook didaftarkan
+otomatis sekali lewat `setWebhook` (URL + `secret_token` acak yang
+disimpan di state, dicek di header tiap POST masuk); kalau gagal,
+dicoba lagi run berikutnya. Selama webhook belum aktif, polling tetap
+jalan sebagai fallback. Sinyal tidak berubah: tetap cron 1 menit,
+jadi sinyal tetap datang ~1–2 menit setelah candle close — yang jadi
+detik hanya balasan perintah.
 
 | Perintah | Fungsi |
 |---|---|
@@ -106,7 +114,7 @@ peringatan (risk aktual melebihi setting — akun terlalu kecil untuk ATR itu).
 | File | Isi |
 |---|---|
 | `wrangler.toml` | Nama Worker `candra-trading-bot`, cron `* * * * *`, binding KV `WATCHER_STATE` |
-| `src/worker.js` | `scheduled()` (cron) + `fetch()` (`/` status, `/test` cek manual) + logika sinyal + perintah/tombol Telegram |
+| `src/worker.js` | `scheduled()` (cron) + `fetch()` (`/` status, `/test` cek manual, `/telegram` webhook) + logika sinyal + perintah/tombol Telegram |
 | `src/config.js` | **Satu tempat**: pair + indikator aktif + aturan strategi |
 | `src/indicators.js` | Fungsi murni RSI, EMA, SMA, ATR, Z-Score + template custom |
 | `test-worker-logic.js` | Test logika + integrasi mock KV/fetch (tanpa internet/token) |

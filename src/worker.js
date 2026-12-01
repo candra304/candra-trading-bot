@@ -123,6 +123,26 @@
  *      state); kalau gagal, dicoba lagi run berikutnya.
  *      ATURAN TETAP: setiap bot Telegram yang dibuat harus
  *      mendaftarkan perintahnya lewat setMyCommands.
+ *
+ * v6 — WEBHOOK (2026-12-01, perintah Candra: "Lelet bot nya" -> "Gas"
+ *      saat ditawari webhook):
+ *   1. Perintah/tombol TIDAK lagi diambil lewat polling getUpdates
+ *      tiap cron run (balasan bisa telat sampai 1 menit). Telegram
+ *      sekarang MENDORONG update ke POST /telegram — balasan masuk
+ *      dalam hitungan detik.
+ *   2. Webhook didaftarkan sekali lewat setWebhook (URL + secret_token
+ *      acak yang disimpan di state.webhookSecret, dicek di header
+ *      x-telegram-bot-api-secret-token tiap POST masuk). Kalau gagal,
+ *      dicoba lagi run berikutnya (seperti setMyCommands).
+ *   3. Logika perintah TIDAK diduplikasi: route /telegram memakai
+ *      ulang pollTelegramCommands lewat fetcher palsu yang
+ *      mengembalikan update itu sebagai hasil getUpdates.
+ *   4. Selama webhook belum aktif, polling tetap jalan (fallback).
+ *      Setelah aktif, cron TIDAK lagi memanggil getUpdates (Telegram
+ *      menjawab 409 kalau webhook aktif dan getUpdates dipanggil).
+ *   Sinyal TIDAK berubah: tetap cron 1 menit + biquote, jadi sinyal
+ *   tetap datang ~1–2 menit setelah candle close. Yang jadi detik
+ *   hanya balasan perintah (/status, /dashboard, /akun, /risk, ...).
  */
 import { PAIRS, STRATEGY, DEFAULT_ACCOUNT } from './config.js';
 import { calcRSI, calcEMA, calcATR } from './indicators.js';
@@ -391,6 +411,47 @@ export async function setBotCommands(env, fetcher = fetch) {
   }
 }
 
+// ---------- v6 — Webhook Telegram (balasan dalam hitungan detik) ----------
+// URL publik Worker untuk webhook — stabil (workers.dev), bukan rahasia
+// (yang rahasia adalah secret_token, disimpan di state, bukan di file).
+export const WEBHOOK_URL = 'https://candra-trading-bot.reactioncandraputra.workers.dev/telegram';
+
+// Daftarkan webhook ke Telegram: update (perintah/tombol) didorong
+// Telegram ke POST /telegram, bukan diambil lewat getUpdates tiap menit.
+// secret_token dibuat sekali (disimpan di state.webhookSecret) dan dicek
+// di header x-telegram-bot-api-secret-token tiap POST masuk.
+// Return true kalau Telegram menjawab ok. drop_pending_updates: false —
+// update yang antre saat webhook didaftarkan tetap dikirim lewat webhook.
+export async function setWebhook(env, fetcher = fetch, secret) {
+  if (!env.TELEGRAM_BOT_TOKEN || !secret) return false;
+  try {
+    const res = await fetcher(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: WEBHOOK_URL,
+        secret_token: secret,
+        allowed_updates: ['message', 'callback_query'],
+        drop_pending_updates: false,
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) return true;
+    console.log('setWebhook ditolak: ' + JSON.stringify(data));
+    return false;
+  } catch (e) {
+    console.log('setWebhook gagal: ' + e.message);
+    return false;
+  }
+}
+
+// Secret acak untuk webhook (dibuat sekali, disimpan di state).
+// crypto.randomUUID ada di Workers + Node modern; fallback kalau tidak ada.
+export function newWebhookSecret() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `wh-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 // Kunci tanggal WIB (YYYY-MM-DD) untuk ringkasan "hari ini".
 export function wibDateKey(date) {
   const { date: w } = wibParts(date);
@@ -570,6 +631,7 @@ export async function pollTelegramCommands(env, fetcher, state, runSummary) {
       const s = runSummary || {};
       const lines = ['🔍 CEK BARUSAN'];
       lines.push(`Pesan dikirim: ${s.messagesSent ?? 0} dari ${s.messagesQueued ?? 0} antrean`);
+      if (s.at) lines.push(`Run terakhir: ${fmtWIB(new Date(s.at))}`);
       if (s.errors?.length) lines.push('Error: ' + s.errors.join(' | '));
       const open = PAIRS.filter((p) => state.pairs?.[p.symbol]?.openPosition)
         .map((p) => {
@@ -704,7 +766,7 @@ function newPairState() {
 
 function newState() {
   return {
-    version: 5,
+    version: 6,
     bootSentAt: null,
     pairs: Object.fromEntries(PAIRS.map((p) => [p.symbol, newPairState()])),
     // v2 — anti-hilang: pesan yang gagal terkirim disimpan di sini,
@@ -721,10 +783,17 @@ function newState() {
     // v5 — dasbor: riwayat trade + flag menu Telegram terdaftar.
     tradeLog: [],
     commandsRegistered: false,
+    // v6 — webhook: Telegram mendorong update ke POST /telegram.
+    // webhookActive = webhook sudah terdaftar; webhookSecret = secret
+    // acak untuk verifikasi header; lastRun = ringkasan run terakhir
+    // (dipakai /cek saat perintah datang lewat webhook).
+    webhookActive: false,
+    webhookSecret: null,
+    lastRun: null,
   };
 }
 
-function loadState(raw) {
+export function loadState(raw) {
   if (!raw) return null;
   try {
     const s = JSON.parse(raw);
@@ -745,7 +814,11 @@ function loadState(raw) {
     // Migrasi -> v5: riwayat trade + flag menu Telegram.
     if (!Array.isArray(s.tradeLog)) s.tradeLog = [];
     if (s.commandsRegistered === undefined) s.commandsRegistered = false;
-    s.version = 5;
+    // Migrasi -> v6: webhook + ringkasan run terakhir.
+    if (s.webhookActive === undefined) s.webhookActive = false;
+    if (s.webhookSecret === undefined) s.webhookSecret = null;
+    if (s.lastRun === undefined) s.lastRun = null;
+    s.version = 6;
     return s;
   } catch {
     return null;
@@ -1006,11 +1079,16 @@ export async function runCheck(env, fetcher = fetch, opts = {}) {
 
   // 4b) v2: jawab perintah bot (/status, /cek, /help) — polling getUpdates.
   //     Dijalankan SETELAH cek market, supaya /cek melaporkan hasil run ini.
-  const runSummary = { messagesQueued: queue.length, messagesSent: sent, errors };
+  //     v6: kalau webhook sudah aktif, polling DILEWATI (perintah datang
+  //     via POST /telegram); getUpdates akan dijawab 409 oleh Telegram.
+  const runSummary = { messagesQueued: queue.length, messagesSent: sent, errors, at: new Date().toISOString() };
+  state.lastRun = runSummary; // ikut tersimpan saat KV ditulis berikutnya
   const offsetBefore = state.telegramOffset;
   const accountBefore = JSON.stringify(state.account);
   try {
-    await pollTelegramCommands(env, fetcher, state, runSummary);
+    if (!state.webhookActive) {
+      await pollTelegramCommands(env, fetcher, state, runSummary);
+    }
   } catch (e) {
     errors.push('Poll perintah Telegram gagal: ' + e.message);
   }
@@ -1028,6 +1106,24 @@ export async function runCheck(env, fetcher = fetch, opts = {}) {
       urgentChange = true;
     } else {
       console.log('setMyCommands gagal — dicoba lagi run berikutnya');
+    }
+  }
+
+  // v6 — webhook: daftarkan sekali, lalu perintah datang via POST /telegram
+  // (balasan dalam hitungan detik). Secret dibuat sekali, disimpan di state.
+  // Kalau gagal, dicoba lagi run berikutnya (seperti setMyCommands).
+  if (!state.webhookActive) {
+    if (!state.webhookSecret) {
+      state.webhookSecret = newWebhookSecret();
+      stateChanged = true;
+      urgentChange = true;
+    }
+    if (await setWebhook(env, fetcher, state.webhookSecret)) {
+      state.webhookActive = true;
+      stateChanged = true;
+      urgentChange = true;
+    } else {
+      console.log('setWebhook gagal — dicoba lagi run berikutnya');
     }
   }
 
@@ -1064,6 +1160,53 @@ export default {
   // GET /test    -> jalankan 1 putaran cek + kirim pesan boot (untuk test manual)
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    // POST /telegram — webhook Telegram (v6): satu update didorong ke sini.
+    // Verifikasi secret_token di header; update diproses lewat jalur
+    // perintah yang SAMA dengan polling (pollTelegramCommands) via fetcher
+    // palsu yang mengembalikan update ini sebagai hasil getUpdates — jadi
+    // logika perintah tidak diduplikasi. Perintah yang sama bisa sampai
+    // 2x kalau Telegram retry (hanya bila balasan lambat) — perintah
+    // bersifat idempotent (/akun set nilai yang sama, /status hanya
+    // kirim 2 balasan). Perubahan setting akun disimpan ke KV; perintah
+    // lain tidak memicu tulis KV.
+    if (url.pathname === '/telegram') {
+      if (request.method !== 'POST') {
+        return Response.json({ error: 'webhook Telegram hanya menerima POST' }, { status: 405 });
+      }
+      let state = null;
+      try {
+        const raw = await getStore(env).get(STATE_KEY);
+        state = loadState(raw);
+      } catch (e) {
+        console.log('KV read gagal: ' + e.message);
+      }
+      if (!state || !state.webhookSecret) {
+        return Response.json({ error: 'webhook belum disiapkan (tunggu cron pertama setelah deploy)' }, { status: 503 });
+      }
+      const secretHeader = request.headers.get('x-telegram-bot-api-secret-token');
+      if (secretHeader !== state.webhookSecret) {
+        return Response.json({ error: 'secret tidak cocok' }, { status: 403 });
+      }
+      let update;
+      try {
+        update = await request.json();
+      } catch {
+        return Response.json({ error: 'body bukan JSON' }, { status: 400 });
+      }
+      const accountBefore = JSON.stringify(state.account);
+      const webhookFetcher = async (u, opts) => {
+        if (String(u).includes('/getUpdates')) {
+          return { ok: true, json: async () => ({ ok: true, result: [update] }) };
+        }
+        return fetch(u, opts);
+      };
+      const answered = await pollTelegramCommands(env, webhookFetcher, state, state.lastRun || { messagesQueued: 0, messagesSent: 0, errors: [] });
+      if (JSON.stringify(state.account) !== accountBefore) {
+        try { await getStore(env).put(STATE_KEY, JSON.stringify(state)); }
+        catch (e) { console.log('KV write gagal: ' + e.message); }
+      }
+      return Response.json({ ok: true, answered });
+    }
     if (url.pathname !== '/' && url.pathname !== '/test') {
       return Response.json({ error: 'route tidak dikenal — pakai / atau /test' }, { status: 404 });
     }
@@ -1084,8 +1227,9 @@ export default {
       mode: 'cloudflare-workers — TELEGRAM ONLY (bot sinyal, tanpa APK)',
       cron: '* * * * *',
       strategy: 'RSI14 M5 + EMA50 H1, sesi 15:00-03:00 WIB',
-      telegramCommands: '/status /cek /dashboard /help /akun /risk /lot — /akun & /risk bisa pakai tombol inline (polling getUpdates tiap cron run)',
-      note: 'Sinyal via cron tiap 1 menit. Buka /test untuk 1x cek manual + pesan boot.',
+      telegramCommands: '/status /cek /dashboard /help /akun /risk /lot — /akun & /risk bisa pakai tombol inline' + (state?.webhookActive ? ' (webhook aktif — balasan detik)' : ' (polling getUpdates tiap cron run)'),
+      webhookActive: !!state?.webhookActive,
+      note: 'Sinyal via cron tiap 1 menit. Perintah via webhook (balasan detik) setelah aktif. Buka /test untuk 1x cek manual + pesan boot.',
       state,
     });
   },

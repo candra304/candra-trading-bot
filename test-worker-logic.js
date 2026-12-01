@@ -28,6 +28,10 @@
  *      throttle tulis KV (max 1x per candle M5 baru).
  *  15. v5 — /dashboard (pesan dasbor + tradeLog harian) + tombol menu
  *      Telegram (setMyCommands, BOT_COMMANDS, flag commandsRegistered).
+ *  16. v6 — webhook Telegram (balasan detik): setWebhook (URL + secret),
+ *      POST /telegram (verifikasi secret, /dashboard + /akun + /cek +
+ *      tombol inline), polling getUpdates dilewati setelah webhook aktif,
+ *      state version 6 + lastRun.
  */
 import fs from 'node:fs';
 import { calcRSI, calcEMA, calcATR, calcZScore, customTemplate, INDICATORS } from './src/indicators.js';
@@ -37,6 +41,7 @@ import workerDefault, {
   calcLot, pnlUsd, riskPerLot, signalMessage, pollTelegramCommands, answerCallbackQuery,
   dashboardMessage, setBotCommands, BOT_COMMANDS, logTradeOpen, logTradeClose,
   helpMessage, wibDateKey, sessionLine,
+  setWebhook, WEBHOOK_URL, newWebhookSecret,
 } from './src/worker.js';
 
 let passed = 0, failed = 0;
@@ -338,6 +343,16 @@ console.log('== 12. v2 TELEGRAM-ONLY: antrean pending + perintah /status ==');
   check('Run berikutnya: pesan antrean yang terkirim = boot + sinyal', telegramTexts.slice(beforeB).some((t) => t.startsWith('✅ Watcher jalan')) && telegramTexts.slice(beforeB).some((t) => t.includes('🟢 BUY XAUUSD')));
 
   // 12b) Perintah /status dari chat Candra dijawab; dari chat lain diabaikan.
+  // v6: di skenario 12 ini webhook BELUM aktif — polling tetap jalan
+  // (fallback). Setelah runCheck, mock menjawab setWebhook ok sehingga
+  // webhookActive jadi true; matikan lagi flag-nya sebelum run berikutnya
+  // yang butuh polling.
+  const disableWebhook12 = async () => {
+    const s = JSON.parse(await kv2.get('state:v1'));
+    s.webhookActive = false;
+    await kv2.put('state:v1', JSON.stringify(s));
+  };
+  await disableWebhook12();
   mockUpdates.push(
     { update_id: 10, message: { chat: { id: 12345 }, text: '/status' } },
     { update_id: 11, message: { chat: { id: 99999 }, text: '/status' } },
@@ -351,6 +366,7 @@ console.log('== 12. v2 TELEGRAM-ONLY: antrean pending + perintah /status ==');
   check('/status: offset maju ke 12 (tidak diproses ulang)', savedC.telegramOffset === 12, `(dapat ${savedC.telegramOffset})`);
 
   // 12c) /cek melaporkan hasil run ini.
+  await disableWebhook12(); // webhook belum aktif — polling tetap jalan
   mockUpdates.push({ update_id: 12, message: { chat: { id: 12345 }, text: '/cek' } });
   const beforeD = telegramTexts.length;
   await runCheck(env2, mockFetchFactory(xauM5));
@@ -710,7 +726,7 @@ console.log('== 15e. runCheck end-to-end v5: tradeLog + menu terdaftar ==');
   const r15a = await runCheck(env15b, countingFetch);
   check('Run 1 v5: 2 pesan (boot + sinyal)', r15a.messagesSent === 2, `(dapat ${r15a.messagesSent})`);
   const saved15a = JSON.parse(await kv15.get('state:v1'));
-  check('Run 1 v5: state version 5', saved15a.version === 5, `(dapat ${saved15a.version})`);
+  check('Run 1 v5: state version 6 (migrasi v6)', saved15a.version === 6, `(dapat ${saved15a.version})`);
   check('Run 1 v5: tradeLog 1 entri BUY terbuka', saved15a.tradeLog?.length === 1 && saved15a.tradeLog[0].direction === 'BUY' && saved15a.tradeLog[0].exit === null, JSON.stringify(saved15a.tradeLog));
   check('Run 1 v5: commandsRegistered true', saved15a.commandsRegistered === true);
   check('Run 1 v5: setMyCommands dipanggil 1x', setCmdCalls === 1, `(dapat ${setCmdCalls})`);
@@ -725,7 +741,152 @@ console.log('== 15e. runCheck end-to-end v5: tradeLog + menu terdaftar ==');
   const res15 = await workerDefault.fetch(new Request('https://candra-trading-bot.example.workers.dev/'), env15b);
   const body15 = await res15.json();
   check('GET / menyebut /dashboard di daftar perintah', String(body15.telegramCommands).includes('/dashboard'));
-  check('GET / state version 5 + tradeLog ada', body15.state?.version === 5 && Array.isArray(body15.state?.tradeLog));
+  check('GET / state version 6 + tradeLog ada', body15.state?.version === 6 && Array.isArray(body15.state?.tradeLog));
+}
+
+console.log('== 16a. v6 — setWebhook (URL + secret) ==');
+{
+  const env16 = { TELEGRAM_BOT_TOKEN: 'TEST_TOKEN', TELEGRAM_CHAT_ID: '12345' };
+  let lastBody = null;
+  const okFetch = async (url, opts) => {
+    lastBody = JSON.parse(opts?.body || '{}');
+    return { ok: true, json: async () => ({ ok: true, result: true }) };
+  };
+  const ok16 = await setWebhook(env16, okFetch, 'secret-abc');
+  check('setWebhook: sukses -> true', ok16 === true);
+  check('setWebhook: url = WEBHOOK_URL', lastBody?.url === WEBHOOK_URL, JSON.stringify(lastBody));
+  check('setWebhook: secret_token terkirim', lastBody?.secret_token === 'secret-abc');
+  check('setWebhook: allowed_updates message + callback_query', Array.isArray(lastBody?.allowed_updates) && lastBody.allowed_updates.includes('message') && lastBody.allowed_updates.includes('callback_query'));
+  check('setWebhook: drop_pending_updates false (antrean lama tetap dikirim)', lastBody?.drop_pending_updates === false);
+  check('WEBHOOK_URL = workers.dev/telegram', WEBHOOK_URL === 'https://candra-trading-bot.reactioncandraputra.workers.dev/telegram', WEBHOOK_URL);
+
+  let called = 0;
+  const countFetch = async () => { called++; return { ok: true, json: async () => ({ ok: true }) }; };
+  check('setWebhook: tanpa token -> false, fetcher tidak dipanggil', (await setWebhook({}, countFetch, 's')) === false && called === 0);
+  check('setWebhook: tanpa secret -> false, fetcher tidak dipanggil', (await setWebhook(env16, countFetch, null)) === false && called === 0);
+  const rejectFetch = async () => ({ ok: true, json: async () => ({ ok: false, description: 'ditolak' }) });
+  check('setWebhook: Telegram menolak -> false', (await setWebhook(env16, rejectFetch, 's')) === false);
+  const throwFetch = async () => { throw new Error('jaringan putus'); };
+  check('setWebhook: network throw -> false', (await setWebhook(env16, throwFetch, 's')) === false);
+
+  const sec1 = newWebhookSecret();
+  const sec2 = newWebhookSecret();
+  check('newWebhookSecret: string tidak kosong', typeof sec1 === 'string' && sec1.length > 0, sec1);
+  check('newWebhookSecret: dua panggilan berbeda', sec1 !== sec2);
+}
+
+console.log('== 16b. v6 — runCheck: setWebhook 1x, polling dilewati setelah aktif ==');
+{
+  const kv16 = new MockKV();
+  let setWebhookCalls = 0;
+  let getUpdatesCalls = 0;
+  let setCmdCalls16 = 0;
+  const countingFetch = async (url, opts) => {
+    if (String(url).includes('/setWebhook')) setWebhookCalls++;
+    if (String(url).includes('/getUpdates')) getUpdatesCalls++;
+    if (String(url).includes('/setMyCommands')) setCmdCalls16++;
+    return mockFetchFactory(xauM5)(url, opts);
+  };
+  const env16b = { TELEGRAM_BOT_TOKEN: 'TEST_TOKEN', TELEGRAM_CHAT_ID: '12345', WATCHER_STATE: kv16 };
+  const r16a = await runCheck(env16b, countingFetch);
+  check('Run 1 v6: 2 pesan (boot + sinyal)', r16a.messagesSent === 2, `(dapat ${r16a.messagesSent})`);
+  check('Run 1 v6: setWebhook dipanggil 1x', setWebhookCalls === 1, `(dapat ${setWebhookCalls})`);
+  check('Run 1 v6: setMyCommands tetap dipanggil 1x', setCmdCalls16 === 1, `(dapat ${setCmdCalls16})`);
+  check('Run 1 v6: getUpdates masih dipanggil 1x (webhook belum aktif saat poll)', getUpdatesCalls === 1, `(dapat ${getUpdatesCalls})`);
+  const saved16a = JSON.parse(await kv16.get('state:v1'));
+  check('Run 1 v6: webhookActive true', saved16a.webhookActive === true);
+  check('Run 1 v6: webhookSecret tersimpan (string)', typeof saved16a.webhookSecret === 'string' && saved16a.webhookSecret.length > 0);
+  check('Run 1 v6: state version 6', saved16a.version === 6);
+  check('Run 1 v6: lastRun tersimpan (messagesSent 2)', saved16a.lastRun?.messagesSent === 2 && !!saved16a.lastRun?.at, JSON.stringify(saved16a.lastRun));
+  await runCheck(env16b, countingFetch);
+  check('Run 2 v6: setWebhook TIDAK dipanggil ulang', setWebhookCalls === 1, `(dapat ${setWebhookCalls})`);
+  check('Run 2 v6: getUpdates TIDAK dipanggil (polling dilewati)', getUpdatesCalls === 1, `(dapat ${getUpdatesCalls})`);
+}
+
+console.log('== 16c. v6 — route POST /telegram (verifikasi secret + perintah) ==');
+{
+  const kv16c = new MockKV();
+  const seed16 = {
+    version: 6, bootSentAt: new Date().toISOString(),
+    pairs: {}, pendingMessages: [], telegramOffset: null,
+    snapshots: { XAUUSD: { lastClose: 3626.30, rsi: 36.6, ema50: 3634.91, atr: 3.56 } },
+    snapshotsAt: new Date().toISOString(),
+    account: { balance: 1000, riskPct: 1 },
+    lastKvWriteM5: null, tradeLog: [], commandsRegistered: true,
+    webhookActive: true, webhookSecret: 'test-secret-123',
+    lastRun: { messagesQueued: 2, messagesSent: 2, errors: [], at: new Date().toISOString() },
+  };
+  await kv16c.put('state:v1', JSON.stringify(seed16));
+  const env16c = { TELEGRAM_BOT_TOKEN: 'TEST_TOKEN', TELEGRAM_CHAT_ID: '12345', WATCHER_STATE: kv16c };
+  const sent16 = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('/sendMessage')) {
+      sent16.push(JSON.parse(opts?.body || '{}'));
+      return { ok: true, json: async () => ({ ok: true, result: {} }) };
+    }
+    if (u.includes('/answerCallbackQuery')) return { ok: true, json: async () => ({ ok: true, result: true }) };
+    throw new Error('URL tidak dikenal di tes 16c: ' + u);
+  };
+  const postTelegram = (update, secret) => workerDefault.fetch(new Request('https://candra-trading-bot.example.workers.dev/telegram', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': secret },
+    body: JSON.stringify(update),
+  }), env16c);
+  try {
+    // Secret salah -> 403, tidak ada balasan.
+    const r403 = await postTelegram({ update_id: 100, message: { chat: { id: 12345 }, text: '/status' } }, 'salah');
+    check('POST /telegram secret salah -> 403', r403.status === 403, `(status ${r403.status})`);
+    check('POST /telegram secret salah: tidak ada balasan', sent16.length === 0);
+    // Secret benar + /dashboard -> 200, dijawab dasbor.
+    const before = sent16.length;
+    const r200 = await postTelegram({ update_id: 101, message: { chat: { id: 12345 }, text: '/dashboard' } }, 'test-secret-123');
+    const b200 = await r200.json();
+    check('POST /telegram /dashboard -> 200 + answered 1', r200.status === 200 && b200.answered === 1, JSON.stringify(b200));
+    check('POST /telegram /dashboard: balasan dasbor terkirim', sent16.slice(before).some((m) => (m.text || '').startsWith('📊 DASHBOARD')));
+    // /akun 2500 lewat webhook -> akun berubah di KV.
+    await postTelegram({ update_id: 102, message: { chat: { id: 12345 }, text: '/akun 2500' } }, 'test-secret-123');
+    const saved16c = JSON.parse(await kv16c.get('state:v1'));
+    check('POST /telegram /akun 2500: akun tersimpan 2500 di KV', saved16c.account.balance === 2500, JSON.stringify(saved16c.account));
+    check('POST /telegram /akun 2500: balasan konfirmasi terkirim', sent16.some((m) => (m.text || '').includes('Akun diatur: $2,500')));
+    // /cek lewat webhook -> memakai lastRun (ada "Run terakhir").
+    const beforeC = sent16.length;
+    await postTelegram({ update_id: 103, message: { chat: { id: 12345 }, text: '/cek' } }, 'test-secret-123');
+    check('POST /telegram /cek: dijawab + menyebut Run terakhir', sent16.slice(beforeC).some((m) => (m.text || '').startsWith('🔍 CEK BARUSAN') && (m.text || '').includes('Run terakhir:')));
+    // Tombol inline akun:5000 lewat webhook -> akun 5000.
+    await postTelegram({ update_id: 104, callback_query: { id: 'cq1', from: { id: 12345 }, message: { chat: { id: 12345 } }, data: 'akun:5000' } }, 'test-secret-123');
+    const saved16d = JSON.parse(await kv16c.get('state:v1'));
+    check('POST /telegram tombol akun:5000: akun tersimpan 5000', saved16d.account.balance === 5000, JSON.stringify(saved16d.account));
+    // Chat lain lewat webhook tetap diabaikan.
+    const beforeE = sent16.length;
+    const rOther = await postTelegram({ update_id: 105, message: { chat: { id: 99999 }, text: '/status' } }, 'test-secret-123');
+    const bOther = await rOther.json();
+    check('POST /telegram chat lain: dijawab 0', bOther.answered === 0 && sent16.length === beforeE, JSON.stringify(bOther));
+    // GET /telegram -> 405. Body bukan JSON -> 400.
+    const r405 = await workerDefault.fetch(new Request('https://candra-trading-bot.example.workers.dev/telegram'), env16c);
+    check('GET /telegram -> 405', r405.status === 405, `(status ${r405.status})`);
+    const r400 = await workerDefault.fetch(new Request('https://candra-trading-bot.example.workers.dev/telegram', { method: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'test-secret-123' }, body: 'bukan-json' }), env16c);
+    check('POST /telegram body bukan JSON -> 400', r400.status === 400, `(status ${r400.status})`);
+    // GET / menyebut webhookActive true.
+    const res16 = await workerDefault.fetch(new Request('https://candra-trading-bot.example.workers.dev/'), env16c);
+    const body16 = await res16.json();
+    check('GET / webhookActive true setelah webhook aktif', body16.webhookActive === true);
+    check('GET / menyebut webhook aktif di daftar perintah', String(body16.telegramCommands).includes('webhook aktif'));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  // KV kosong -> webhook belum disiapkan (503).
+  {
+    const kvEmpty = new MockKV();
+    const envEmpty = { TELEGRAM_BOT_TOKEN: 'TEST_TOKEN', TELEGRAM_CHAT_ID: '12345', WATCHER_STATE: kvEmpty };
+    const r503 = await workerDefault.fetch(new Request('https://candra-trading-bot.example.workers.dev/telegram', {
+      method: 'POST',
+      headers: { 'x-telegram-bot-api-secret-token': 'apa-pun' },
+      body: JSON.stringify({ update_id: 1, message: { chat: { id: 12345 }, text: '/status' } }),
+    }), envEmpty);
+    check('POST /telegram KV kosong -> 503', r503.status === 503, `(status ${r503.status})`);
+  }
 }
 
 console.log(`\nHasil: ${passed} lulus, ${failed} gagal`);
